@@ -607,3 +607,15 @@ def state():
         ],
         "auto_checkpoint_s": _checkpoint_interval,
     }
+
+
+if __name__ == "__main__":
+    # run as `python worker.py` (the way bootstrap/installer launches it)
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=int(os.environ.get("COLAB_RE_PORT", "8765")),
+        log_level="warning",
+    )
