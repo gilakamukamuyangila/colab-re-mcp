@@ -69,19 +69,51 @@ def fetch_worker() -> None:
         sys.exit("FATAL: could not fetch worker.py (check repo URL)")
 
 
+PY: str = sys.executable  # interpreter that will run worker.py (venv if ok, system otherwise)
+
+
 def ensure_venv() -> None:
-    if not (VENV / "bin" / "python").exists():
+    """FastAPI runtime with venv -> system fallback.
+
+    Some Colab images ship a broken python3-venv (ensurepip fails), so:
+      1. try a venv; validate it can import pip AND run;
+      2. if anything is off, wipe it and use the system interpreter with
+         `pip install --break-system-packages` (Colab is ephemeral anyway).
+    """
+    global PY
+    venv_py = VENV / "bin" / "python"
+    venv_ok = False
+    if not venv_py.exists():
         log("creating venv (first run only)...")
-        sh([sys.executable, "-m", "venv", str(VENV)])
-    py = str(VENV / "bin" / "python")
-    r = subprocess.run(
-        [py, "-c", "import fastapi, uvicorn"], capture_output=True
-    )
-    if r.returncode != 0:
-        log("installing fastapi+uvicorn into venv (pip cache)...")
-        sh([py, "-m", "pip", "install", "--prefer-binary", "fastapi", "uvicorn"])
+        r = sh([sys.executable, "-m", "venv", str(VENV)])
+        venv_ok = r.returncode == 0
     else:
-        log("venv warm: fastapi+uvicorn already importable.")
+        venv_ok = True  # warm from a previous cell run
+    if venv_ok and venv_py.exists():
+        # venv 'created' but ensurepip may still have failed -> pip unusable
+        r = subprocess.run(
+            [str(venv_py), "-m", "pip", "--version"], capture_output=True
+        )
+        if r.returncode == 0:
+            PY = str(venv_py)
+        else:
+            log("venv has no usable pip (broken ensurepip); removing it...")
+            shutil.rmtree(VENV, ignore_errors=True)
+            venv_ok = False
+    else:
+        shutil.rmtree(VENV, ignore_errors=True)
+
+    r = subprocess.run([PY, "-c", "import fastapi, uvicorn"], capture_output=True)
+    if r.returncode != 0:
+        log(f"installing fastapi+uvicorn ({'venv' if PY != sys.executable else 'system'})...")
+        sh([PY, "-m", "pip", "install", "--prefer-binary", "fastapi", "uvicorn"])
+        r2 = subprocess.run([PY, "-c", "import fastapi, uvicorn"], capture_output=True)
+        if r2.returncode != 0:
+            log("plain pip failed (PEP 668?); retrying with --break-system-packages...")
+            sh([PY, "-m", "pip", "install", "--prefer-binary",
+                "--break-system-packages", "fastapi", "uvicorn"])
+    else:
+        log("runtime warm: fastapi+uvicorn already importable.")
 
 
 def optional_re_tools() -> None:
@@ -95,7 +127,7 @@ def optional_re_tools() -> None:
 def start_worker(token: str) -> subprocess.Popen:
     env = dict(os.environ, COLAB_RE_TOKEN=token, COLAB_RE_BASE=str(BASE))
     proc = subprocess.Popen(
-        [str(VENV / "bin" / "python"), str(WORKER)],
+        [PY, str(WORKER)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     # give it a moment and fail fast on import errors
