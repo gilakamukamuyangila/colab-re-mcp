@@ -159,14 +159,13 @@ def ensure_cloudflared() -> bool:
         return True
     CLOUDFLARED.parent.mkdir(parents=True, exist_ok=True)
     arch = "linux-amd64" if os.uname().machine == "x86_64" else "linux-386"
-    url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-{arch}.tgz"
-    r = sh(["curl", "-fsSL", url, "-o", str(CLOUDFLARED) + ".tgz"])
+    # Linux assets are bare binaries (no .tgz — that's macOS only)
+    url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-{arch}"
+    r = sh(["curl", "-fsSL", url, "-o", str(CLOUDFLARED)])
     if r.returncode != 0:
         log("cloudflared download failed; will run without tunnel")
         return False
-    sh(["tar", "-xzf", str(CLOUDFLARED) + ".tgz", "-C", str(CLOUDFLARED.parent)])
     os.chmod(CLOUDFLARED, 0o755)
-    (CLOUDFLARED.with_suffix(".tgz")).unlink(missing_ok=True)
     return True
 
 
