@@ -9,11 +9,13 @@ Implements the mandatory mechanisms:
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from config import Config
 
@@ -64,8 +66,6 @@ class Client:
                     raw = resp.read()
                     ctype = resp.headers.get("content-type", "")
                     if "application/json" in ctype:
-                        import json
-
                         return json.loads(raw.decode("utf-8", "replace") or "{}")
                     return raw
             except urllib.error.HTTPError as e:
@@ -87,8 +87,6 @@ class Client:
         return out if isinstance(out, dict) else {"raw": out.decode("utf-8", "replace")}
 
     def post_json(self, path: str, payload: dict, **kw) -> dict:
-        import json
-
         body = json.dumps(payload).encode("utf-8")
         kw.setdefault("headers", {})["Content-Type"] = "application/json"
         out = self._request("POST", path, body=body, **kw)
@@ -100,7 +98,11 @@ class Client:
         return self.cfg.download_dir / f".{direction}-{stem}-{local.name}"
 
     def upload_file(self, local: Path, remote: str) -> dict:
-        """Send a local file to Colab in chunks; resumes from last acked chunk."""
+        """Send a local file to Colab in chunks; resumes from last acked chunk.
+
+        A tunnel hiccup mid-transfer surfaces as 409 (offset mismatch) on the
+        next chunk PUT -- recover instead of failing the whole upload.
+        """
         if not local.is_file():
             raise BridgeError(f"local file not found: {local}")
         total = local.stat().st_size
@@ -118,22 +120,60 @@ class Client:
         upload_id = meta["upload_id"]
         chunk_size = int(meta.get("chunk_size", self.cfg.chunk_size))
 
-        sent = int(meta.get("received", 0))  # resume offset
+        sent = int(meta.get("received", 0))  # server-acked resume offset
         with open(local, "rb") as f:
             f.seek(sent)
             idx = sent // chunk_size
+            consecutive_errors = 0
             while f.tell() < total:
                 data = f.read(chunk_size)
-                self._request(
-                    "PUT",
-                    f"/upload/chunk/{upload_id}/{idx}",
-                    body=data,
-                    headers={"Content-Type": "application/octet-stream"},
-                    timeout=max(60.0, self.cfg.request_timeout),
-                )
-                sent += len(data)
-                idx += 1
+                try:
+                    r = self._request(
+                        "PUT",
+                        f"/upload/chunk/{upload_id}/{idx}",
+                        body=data,
+                        headers={"Content-Type": "application/octet-stream"},
+                        timeout=max(60.0, self.cfg.request_timeout),
+                        retries=0,  # per-chunk; we re-align instead of blind retry
+                    )
+                except BridgeError as e:
+                    msg = str(e)
+                    if "409" in msg or "offset mismatch" in msg:
+                        # worker's offset differs (tunnel hiccup dup/retry) -> re-align
+                        st = self._chunk_ack(upload_id)
+                        if st is not None:
+                            off = st
+                            sent, idx = off, off // chunk_size
+                            f.seek(sent)
+                            consecutive_errors = 0
+                            continue
+                    consecutive_errors += 1
+                    if consecutive_errors > 5:
+                        raise
+                    time.sleep(1.0)
+                    continue
+                consecutive_errors = 0
+                if isinstance(r, dict) and "received" in r:
+                    sent = int(r["received"])
+                    idx = int(r.get("next_index", sent // chunk_size))
+                else:
+                    sent += len(data)
+                    idx += 1
         return self.post_json("/upload/finish", {"upload_id": upload_id})
+
+    def _chunk_ack(self, upload_id: str) -> int | None:
+        """Ask the worker for its current received offset (from the 409 body)."""
+        try:
+            self._request(
+                "PUT", f"/upload/chunk/{upload_id}/0",
+                body=b"", headers={"Content-Type": "application/octet-stream"},
+                retries=0,
+            )
+        except BridgeError as e:
+            m = re.search(r"['\"]received['\"]:\s*(\d+)", str(e))
+            if m:
+                return int(m.group(1))
+        return None
 
     def download_file(self, remote: str, local: Path) -> dict:
         """Fetch a Colab file in chunks; resumes from last written chunk."""
@@ -156,11 +196,23 @@ class Client:
         idx = done // chunk_size
         with open(part, mode) as f:
             while done < total:
-                data = self._request(
-                    "GET",
-                    f"/download/chunk/{download_id}/{idx}",
-                    timeout=max(120.0, self.cfg.request_timeout * 2),
-                )
+                try:
+                    data = self._request(
+                        "GET",
+                        f"/download/chunk/{download_id}/{idx}",
+                        timeout=max(120.0, self.cfg.request_timeout * 2),
+                        retries=0,  # loop re-raises non-retryable errors itself
+                    )
+                except BridgeError as e:
+                    # 416 = past EOF: worker v2.0.1 signals end-of-stream;
+                    # only OK if we actually have all bytes by now
+                    if "416" in str(e):
+                        if done >= total:
+                            break
+                        raise BridgeError(
+                            f"unexpected early 416: have {done}/{total} bytes"
+                        ) from e
+                    raise
                 if isinstance(data, dict):
                     raise BridgeError(f"unexpected json chunk: {data}")
                 if not data:

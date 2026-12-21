@@ -24,7 +24,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 # ---------------------------------------------------------------------------
@@ -65,8 +65,6 @@ def _auth(authorization: str | None) -> None:
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    if request.url.path in ("/health", "/state"):  # still token-protected below
-        pass
     try:
         _auth(request.headers.get("authorization"))
     except HTTPException as e:
@@ -126,18 +124,22 @@ class Job:
         self.state = "done" if self.exit_code == 0 else "failed"
 
     def kill(self) -> None:
-        if self.proc and self.state == "running":
-            try:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
-                for _ in range(10):
-                    if self.proc.poll() is not None:
-                        break
-                    time.sleep(0.5)
-                if self.proc.poll() is None:
-                    os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
-                self.state = "killed"
-            except ProcessLookupError:
-                pass
+        if self.state != "running":
+            return
+        self.state = "killed"  # set first: races with run() finishing
+        self.finished = self.finished or time.time()
+        if not self.proc:
+            return  # handle lost (already reaped) -> state stays 'killed'
+        try:
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            for _ in range(10):
+                if self.proc.poll() is not None:
+                    break
+                time.sleep(0.5)
+            if self.proc.poll() is None:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # already dead; state stays 'killed'
 
     def info(self) -> dict:
         return {
@@ -228,11 +230,14 @@ def job_cancel(job_id: str):
 @app.post("/exec")
 async def exec_sync(request: Request):
     body = await request.json()
-    cmd = (body.get("cmd") or "").strip()
+    cmd = (body.get("cmd") or "").strip() if isinstance(body.get("cmd"), str) else ""
     if not cmd:
         raise HTTPException(400, "empty cmd")
-    timeout = min(float(body.get("timeout", 30)), 300)
-    cwd_rel = body.get("cwd", "workspace")
+    try:
+        timeout = min(float(body.get("timeout", 30)), 300)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "timeout must be a number")
+    cwd_rel = body.get("cwd", "workspace") or "workspace"
     cwd = WORKSPACE if cwd_rel in ("", ".", "workspace") else safe_path(cwd_rel)
     if not cwd.is_dir():
         raise HTTPException(400, f"cwd not a dir: {cwd_rel!r}")
@@ -306,8 +311,12 @@ def file_read(path: str, max_bytes: int = 16384):
 @app.post("/file")
 async def file_write(request: Request):
     body = await request.json()
-    path = (body.get("path") or "").strip()
+    path = (body.get("path") or "").strip() if isinstance(body.get("path"), str) else ""
     content = body.get("content", "")
+    if not path:
+        raise HTTPException(400, "empty path")
+    if not isinstance(content, str):
+        raise HTTPException(400, "content must be a string (use upload for binaries)")
     if not path:
         raise HTTPException(400, "empty path")
     if len(content.encode("utf-8")) > 4 * 1024 * 1024:
@@ -354,6 +363,16 @@ def file_info(path: str):
 # ---------------------------------------------------------------------------
 
 _transfers: dict[str, dict] = {}
+_TRANSFERS_TTL = 6 * 3600  # drop idle transfer metadata after 6h (memory guard)
+
+_transfers_sweeper = None
+
+
+def _sweep_transfers() -> None:
+    """Remove finished/abandoned transfer records so long sessions don't leak."""
+    cutoff = time.time() - _TRANSFERS_TTL
+    for k in [k for k, v in _transfers.items() if v.get("created", 0) < cutoff]:
+        _transfers.pop(k, None)
 
 
 def _sha256_file(p: Path) -> str:
@@ -367,19 +386,21 @@ def _sha256_file(p: Path) -> str:
 @app.post("/upload/init")
 async def upload_init(req: Request):
     body = await req.json()
-    target = safe_path(body["path"])
+    target = safe_path(body.get("path", ""))
+    sha = body.get("sha256", "")
+    size = body.get("size")
+    if not sha or not isinstance(size, int) or size < 0:
+        raise HTTPException(400, "fields 'path', 'size' (int) and 'sha256' are required")
+    _sweep_transfers()
     target.parent.mkdir(parents=True, exist_ok=True)
     upload_id = uuid.uuid4().hex[:12]
     part = TMP_DIR / f"up-{upload_id}.part"
-    received = 0
-    if part.exists():  # resume a previous attempt of the same id is not possible; fresh
-        part.unlink()
+    part.unlink(missing_ok=True)  # fresh id each time; no stale leftovers
     _transfers[upload_id] = {
-        "target": str(target), "size": int(body["size"]),
-        "sha256": body["sha256"], "part": str(part),
-        "received": 0, "chunks": {}, "created": time.time(),
+        "target": str(target), "size": size, "sha256": sha,
+        "part": str(part), "received": 0, "chunks": {}, "created": time.time(),
     }
-    return {"upload_id": upload_id, "chunk_size": CHUNK_SIZE, "received": received}
+    return {"upload_id": upload_id, "chunk_size": CHUNK_SIZE, "received": 0}
 
 
 @app.put("/upload/chunk/{upload_id}/{idx}")
@@ -404,7 +425,8 @@ async def upload_chunk(upload_id: str, idx: int, request: Request):
 @app.post("/upload/finish")
 async def upload_finish(request: Request):
     body = await request.json()
-    t = _transfers.get(body["upload_id"])
+    uid = body.get("upload_id", "")
+    t = _transfers.get(uid)
     if not t:
         raise HTTPException(404, "unknown upload")
     part = Path(t["part"])
@@ -415,20 +437,22 @@ async def upload_finish(request: Request):
     sha = _sha256_file(part)
     if sha != t["sha256"]:
         part.unlink(missing_ok=True)
+        _transfers.pop(uid, None)
         raise HTTPException(400, f"sha256 mismatch: {sha} != {t['sha256']}")
     target = Path(t["target"])
     target.parent.mkdir(parents=True, exist_ok=True)
     part.replace(target)
-    _transfers.pop(body["upload_id"], None)
+    _transfers.pop(uid, None)
     return {"path": str(target.relative_to(WORKSPACE)), "size": t["size"], "sha256": sha}
 
 
 @app.post("/download/init")
 async def download_init(request: Request):
     body = await request.json()
-    src = safe_path(body["path"])
+    src = safe_path(body.get("path", ""))
     if not src.is_file():
-        raise HTTPException(404, f"no file: {body['path']}")
+        raise HTTPException(404, f"no file: {body.get('path')!r}")
+    _sweep_transfers()
     download_id = uuid.uuid4().hex[:12]
     _transfers[download_id] = {"path": str(src), "created": time.time()}
     return {
@@ -489,30 +513,11 @@ def pack(source_rel: str, archive_rel: str) -> dict:
         if not src.is_dir():
             raise HTTPException(400, f"not a directory: {source_rel!r}")
         archive = safe_path(archive_rel)
-        if archive.suffix not in (".zip", ".zst") and not archive_rel.endswith((".tar.zst", ".zip")):
-            raise HTTPException(400, "archive must end with .tar.zst or .zip")
+        if not archive_rel.endswith((".tar.zst", ".zip", ".tar.gz")):
+            raise HTTPException(400, "archive must end with .tar.zst, .tar.gz or .zip")
         archive.parent.mkdir(parents=True, exist_ok=True)
         tmp = archive.with_suffix(archive.suffix + ".tmp")
-        if archive_rel.endswith(".tar.zst"):
-            with tarfile.open(tmp, "w") as tar:  # uncompressed tar first
-                for child in sorted(src.rglob("*")):
-                    tar.add(child, arcname=str(child.relative_to(src)))
-            import shutil as _sh
-
-            if _sh.which("zstd"):  # binary path (Colab default)
-                import subprocess as sp
-
-                with open(tmp, "rb") as fin, open(archive, "wb") as fout:
-                    sp.run(["zstd", "-T2", "-19", "-f", "-", "-o", "/dev/stdout"],
-                           stdin=fin, stdout=fout, check=True)
-            else:  # python fallback (local sandboxes without zstd binary)
-                import zstandard
-
-                cctx = zstandard.ZstdCompressor(level=19, threads=-1)
-                with open(tmp, "rb") as fin, open(archive, "wb") as fout:
-                    cctx.copy_stream(fin, fout)
-            tmp.unlink(missing_ok=True)
-        else:
+        if archive_rel.endswith(".zip"):
             import zipfile
 
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -520,6 +525,33 @@ def pack(source_rel: str, archive_rel: str) -> dict:
                     if child.is_file():
                         z.write(child, str(child.relative_to(src)))
             tmp.replace(archive)
+        else:  # .tar.zst (preferred) or .tar.gz (stdlib fallback)
+            import shutil as _sh
+
+            mode = "tar.zst" if archive_rel.endswith(".tar.zst") else "tar.gz"
+            with tarfile.open(tmp, "w" if mode == "tar.zst" else "w:gz") as tar:
+                for child in sorted(src.rglob("*")):
+                    tar.add(child, arcname=str(child.relative_to(src)))
+            if mode == "tar.zst":
+                if _sh.which("zstd"):  # compress the plain tar via the binary
+                    import subprocess as sp
+
+                    final = archive.with_suffix(archive.suffix + ".tmp2")
+                    with open(tmp, "rb") as fin, open(final, "wb") as fout:
+                        sp.run(["zstd", "-T2", "-f", "-", "-o", "/dev/stdout"],
+                               stdin=fin, stdout=fout, check=True)
+                    tmp.unlink(missing_ok=True)
+                    final.replace(archive)
+                else:
+                    # no zstd binary and no zstandard module on many Colab
+                    # images -> deliver a plain tar with a .tar.zst name is a
+                    # lie; fall back to a real gzip archive instead
+                    gz = archive.with_suffix(".tar.gz")
+                    with tarfile.open(gz, "w:gz") as tar:
+                        for child in sorted(src.rglob("*")):
+                            tar.add(child, arcname=str(child.relative_to(src)))
+                    tmp.unlink(missing_ok=True)
+                    archive = gz
         sha = _sha256_file(archive)
         return {
             "archive": str(archive.relative_to(WORKSPACE)),
@@ -548,7 +580,10 @@ async def pack_endpoint(request: Request):
 
 def _checkpoint_loop():
     while True:
-        time.sleep(_checkpoint_interval or 0)
+        interval = _checkpoint_interval or 0
+        time.sleep(interval if interval > 0 else 60)  # sleep(None) would raise
+        if not _checkpoint_interval or _checkpoint_interval <= 0:
+            continue  # disabled between rounds; re-check next wake
         try:
             pack("out", "out/artifacts.tar.zst")
         except HTTPException:

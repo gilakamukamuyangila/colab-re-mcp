@@ -10,9 +10,7 @@ resumable file transfer. Output fed back into the LLM context is capped
 from __future__ import annotations
 
 import json
-import shlex
 import sys
-import threading
 import time
 import urllib.parse
 from pathlib import Path
