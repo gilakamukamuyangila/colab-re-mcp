@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.part
+download/
+.colab_re_mcp/
+state.json

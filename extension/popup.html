@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Colab RE MCP</title>
+  <style>
+    body { font: 13px system-ui, sans-serif; width: 320px; margin: 8px; }
+    h1 { font-size: 14px; margin: 4px 0 8px; }
+    .row { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
+    .mono { font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all;
+            background: #f2f2f2; padding: 4px 6px; border-radius: 4px; flex: 1; }
+    button { padding: 4px 10px; }
+    .ok { color: #1a7f37; } .bad { color: #b42318; }
+    small { color: #666; }
+  </style>
+</head>
+<body>
+  <h1>Colab RE MCP Helper</h1>
+
+  <div class="row"><span class="mono" id="url">–</span><button id="copyUrl">Copy URL</button></div>
+  <div class="row"><span class="mono" id="token">–</span><button id="copyToken">Copy Token</button></div>
+  <div class="row"><button id="copyPair">Copy pair_session(...)</button>
+                   <button id="clear">Clear</button></div>
+
+  <div id="health">tunnel health: –</div>
+  <small>Auto-detected from the Colab bootstrap output. Rotate on restart: just
+  run the cell again and reopen this popup.</small>
+
+  <script src="popup.js"></script>
+</body>
+</html>

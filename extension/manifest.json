@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Colab RE MCP Helper",
+  "version": "1.0.0",
+  "description": "Keep the Colab tab alive (anti-AFK) and quick-copy the tunnel URL + bearer token for colab-re-mcp pairing.",
+  "permissions": ["storage", "alarms", "clipboardWrite", "notifications"],
+  "host_permissions": ["https://colab.research.google.com/*", "https://*.trycloudflare.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://colab.research.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
