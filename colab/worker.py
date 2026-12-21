@@ -445,6 +445,9 @@ def download_chunk(download_id: str, idx: int):
         raise HTTPException(404, "unknown download; call download/init first")
     src = Path(t["path"])
     offset = idx * CHUNK_SIZE
+    size = src.stat().st_size
+    if offset >= size:  # past EOF: 416 so clients can detect end-of-stream
+        raise HTTPException(416, f"offset {offset} beyond file size {size}")
     with open(src, "rb") as f:
         f.seek(offset)
         data = f.read(CHUNK_SIZE)
