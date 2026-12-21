@@ -59,9 +59,9 @@ def fetch_worker() -> None:
     """Get worker.py next to the bootstrap (repo copy preferred, curl fallback)."""
     if WORKER.exists():
         return
+    WORKER.parent.mkdir(parents=True, exist_ok=True)  # curl needs the dir to exist first
     local = Path("colab/worker.py")
     if local.exists():
-        WORKER.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(local, WORKER)
         return
     r = sh(["curl", "-fsSL", f"{REPO_RAW}/colab/worker.py", "-o", str(WORKER)])
