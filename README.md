@@ -35,20 +35,27 @@ colab-re-mcp/
     └── icons/            # icon16/48/128.png
 ```
 
-## Tools MCP
+## Tools MCP (v2.0 — 18 tools)
 
 | Tool | Fungsi |
 | --- | --- |
 | `pair_session(url, token, workspace?)` | Pairing/rotasi ke sesi Colab aktif; langsung divalidasi via health check. Tanpa restart MCP. |
-| `health_check()` | Uptime, CPU, job aktif, RTT tunnel. |
+| `health_check()` | Uptime, CPU, RAM total/available, disk free, job aktif, RTT tunnel. |
 | `sync_state()` | Job + checkpoint terakhir + penggunaan disk; untuk pulih setelah disconnect. |
 | `start_job(cmd, cwd?, name?)` | Jalankan perintah shell berat secara async; log penuh ke `workspace/logs/job-<id>.log`. |
 | `job_status(job_id)` | status/exit code/runtime. |
+| `jobs_list(limit?)` | daftar job terbaru (newest first) — re-discover job_id setelah context terpotong. |
+| `wait_job(job_id, timeout?)` | blok server-side sampai job selesai (tunnel friendly); balik status + 20 baris log terakhir dalam 1 call. |
 | `tail_log(job_id, max_lines?)` | ekor log (di-cap agar hemat konteks LLM). |
 | `cancel_job(job_id)` | SIGTERM lalu SIGKILL ke process group. |
+| `quick_exec(cmd, timeout?)` | **v2:** perintah kecil sinkron (≤300s, output ≤8KB) — `which`, `file`, cek versi, dsb. |
 | `upload_file(local_path, remote_path)` | chunk 1MB, sha256, auto-resume. |
 | `download_file(remote_path, local_path?)` | chunk, sha256, resume dari `.part`. |
 | `list_dir(remote_path?)` | listing dalam workspace. |
+| `read_file(remote_path, max_bytes?)` | **v2:** baca file teks kecil di Colab langsung ke chat (≤128KB). |
+| `write_file(remote_path, content)` | **v2:** tulis file teks di Colab dari chat (≤4MB) — drop script tanpa upload. |
+| `delete_path(remote_path)` | **v2:** hapus file / dir kosong (menolak dir berisi — anti rm -rf). |
+| `file_info(remote_path)` | **v2:** stat + sha256 file/direktori di Colab. |
 | `pack_artifacts(source?, archive?, interval?)` | zip/tar.zst + auto-checkpoint berkala ke `workspace/out/`. |
 
 Semua akses file di Colab **dikunci ke `workspace/`** (path traversal guard di `safe_path`).
@@ -104,15 +111,26 @@ Rotasi token = regenerate di Colab (rerun bootstrap) + `pair_session` lagi. Stat
 
 ## Contoh urutan tool call Hermes
 
+Alur klasik (binary masuk → analisis → hasil pulang):
+
 ```
 pair_session(url="https://x.trycloudflare.com", token="TOK")
 upload_file(local_path="/home/me/samples/firmware.bin", remote_path="samples/firmware.bin")
+write_file(remote_path="analyze.py", content="<script analisis lengkap>")
 start_job(cmd="python analyze.py samples/firmware.bin", name="firmware-analyze")
-job_status(job_id="<id>")
-tail_log(job_id="<id>", max_lines=40)
+wait_job(job_id="<id>", timeout=120)          # tunggu sekali call, dapat status+tail
 pack_artifacts(source="out", archive="out/artifacts.tar.zst")
-download_file(remote_path="out/artifacts.tar.zst", local_path="")
+download_file(remote_path="out/artifacts.tar.zst")
 sync_state()
+```
+
+Alur cepat (v2) untuk eksplorasi tanpa banyak gerakan:
+
+```
+pair_session(url=..., token=...)
+quick_exec(cmd="file samples/firmware.bin; sha256sum samples/firmware.bin")   # identifikasi instan
+read_file(remote_path="out/report.txt")        # baca hasil kecil langsung ke chat
+jobs_list()                                    # lupa job_id? list lagi
 ```
 
 ## Ekstensi browser (anti-AFK)
@@ -141,3 +159,23 @@ sync_state()
 - Quick tunnel `trycloudflare.com` tanpa SLA; jika sering putus, pertimbangkan named tunnel Cloudflare (perlu akun) — worker tidak perlu berubah, hanya cara tunnel dibuat.
 - `pack_artifacts` .tar.zst memerlukan binary `zstd` (Colab punya default; bootstrap `--with-re-tools` memastikan).
 - Job runner sengaja **tidak** sandbox penuh (agent punya kebutuhan tool beragam); kepercayaan bersandar pada VM Colab yang ephemeral + workspace jail.
+
+## Smoke/stress test di Colab
+
+Setelah bootstrap jalan dan Anda sudah `pair_session` dari agent, minta agent menjalankan rangkaian ini untuk memverifikasi link end-to-end:
+
+```
+health_check()                                   # RAM/disk/uptime
+quick_exec(cmd="nproc; free -m | head -2; df -h /content | tail -1")
+quick_exec(cmd="seq 1 200000 > workspace/out/seq.txt; wc -l workspace/out/seq.txt")
+write_file(remote_path="stresstest.py", content="import hashlib,os\nprint('hash', hashlib.sha256(os.urandom(8*1024*1024)).hexdigest())\n")
+quick_exec(cmd="python stresstest.py")
+start_job(cmd="sleep 45; echo background-done", name="bg-wait")
+quick_exec(cmd="ls")                             # tunjukkan tunnel tetap hidup saat job jalan
+wait_job(job_id="<id>", timeout=60)
+pack_artifacts(source="out", archive="out/stress.tar.zst")
+download_file(remote_path="out/stress.tar.zst")
+sync_state()
+```
+
+Point yang dicek: tunnel tidak mati saat job panjang jalan (async), transfer chunk+sha256 hidup dua arah, checkpoint muncul di `sync_state()`, dan semua guard tetap menolak path di luar `workspace/` (coba `quick_exec(cmd="ls /etc > workspace/out/x.txt")` — diperbolehkan karena output-nya yang dikunci, tapi `read_file("../../etc/passwd")` akan ditolak).

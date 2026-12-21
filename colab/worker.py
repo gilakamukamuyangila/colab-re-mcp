@@ -15,6 +15,7 @@ import hmac
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import tarfile
 import threading
@@ -48,7 +49,7 @@ STARTED_AT = time.time()
 for _p in (WORKSPACE, OUT_DIR, LOGS_DIR, TMP_DIR):
     _p.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="colab-re-mcp worker", version="1.0")
+app = FastAPI(title="colab-re-mcp worker", version="2.0")
 
 # ---------------------------------------------------------------------------
 # Auth
@@ -126,8 +127,6 @@ class Job:
 
     def kill(self) -> None:
         if self.proc and self.state == "running":
-            import signal
-
             try:
                 os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
                 for _ in range(10):
@@ -222,6 +221,133 @@ def job_cancel(job_id: str):
     job = runner.get(job_id)
     job.kill()
     return job.info()
+
+
+# v2: quick synchronous exec for small commands (guards against blocking
+# the tunnel: hard timeout, capped output, full log still on disk)
+@app.post("/exec")
+async def exec_sync(request: Request):
+    body = await request.json()
+    cmd = (body.get("cmd") or "").strip()
+    if not cmd:
+        raise HTTPException(400, "empty cmd")
+    timeout = min(float(body.get("timeout", 30)), 300)
+    cwd_rel = body.get("cwd", "workspace")
+    cwd = WORKSPACE if cwd_rel in ("", ".", "workspace") else safe_path(cwd_rel)
+    if not cwd.is_dir():
+        raise HTTPException(400, f"cwd not a dir: {cwd_rel!r}")
+    log_path = LOGS_DIR / f"exec-{uuid.uuid4().hex[:8]}.log"
+    with open(log_path, "wb") as log:
+        log.write(f"$ {cmd}\n".encode())
+    try:
+        proc = subprocess.run(
+            ["bash", "-lc", cmd], cwd=str(cwd), timeout=timeout,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        out, rc = proc.stdout, proc.returncode
+        state = "done" if rc == 0 else "failed"
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"") + b"\n[TIMEOUT]"
+        rc, state = 124, "timeout"
+    with open(log_path, "ab") as log:
+        log.write(out if isinstance(out, bytes) else str(out).encode())
+    text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out)
+    return {
+        "state": state, "exit_code": rc, "timeout_s": timeout,
+        "stdout": text[:TEXT_CAP],
+        "stdout_bytes": len(text),
+        "truncated": len(text) > TEXT_CAP,
+        "log": str(log_path.relative_to(WORKSPACE)),
+    }
+
+
+# v2: job listing + wait
+@app.get("/jobs")
+def jobs_list(limit: int = 20):
+    with runner.lock:
+        jobs = sorted(runner.jobs.values(), key=lambda j: j.started, reverse=True)
+    return {"count": min(len(jobs), limit), "jobs": [j.info() for j in jobs[:limit]]}
+
+
+@app.get("/job/wait/{job_id}")
+def job_wait(job_id: str, timeout: int = 60):
+    job = runner.get(job_id)
+    deadline = time.time() + min(timeout, 300)
+    while job.state == "running" and time.time() < deadline:
+        time.sleep(0.5)
+    info = job.info()
+    info["waited_s"] = round(time.time() - (job.started or time.time()), 1)
+    tail = runner.tail(job_id, 20)
+    return {**info, "tail": tail[:TEXT_CAP]}
+
+
+# ---------------------------------------------------------------------------
+# v2: remote file conveniences for agents
+# ---------------------------------------------------------------------------
+
+@app.get("/file")
+def file_read(path: str, max_bytes: int = 16384):
+    p = safe_path(path)
+    if not p.is_file():
+        raise HTTPException(404, f"no file: {path!r}")
+    size = p.stat().st_size
+    limit = min(max(int(max_bytes), 1), 131072)
+    with open(p, "rb") as f:
+        data = f.read(limit)
+    text = data.decode("utf-8", "replace")
+    return {
+        "path": path, "size": size, "returned_bytes": len(data),
+        "truncated": size > limit,
+        "content": text if size else "",
+    }
+
+
+@app.post("/file")
+async def file_write(request: Request):
+    body = await request.json()
+    path = (body.get("path") or "").strip()
+    content = body.get("content", "")
+    if not path:
+        raise HTTPException(400, "empty path")
+    if len(content.encode("utf-8")) > 4 * 1024 * 1024:
+        raise HTTPException(400, "content too large (max 4MB); upload_file instead")
+    p = safe_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    binary = content.encode("utf-8")
+    p.write_bytes(binary)
+    return {
+        "path": path, "size": len(binary),
+        "sha256": hashlib.sha256(binary).hexdigest(),
+    }
+
+
+@app.delete("/file")
+def file_delete(path: str):
+    p = safe_path(path)
+    if not p.exists():
+        raise HTTPException(404, f"no such path: {path!r}")
+    if p.is_dir():
+        if any(p.iterdir()):
+            raise HTTPException(400, f"dir not empty (recursive delete refused): {path!r}")
+        p.rmdir()
+    else:
+        p.unlink()
+    return {"deleted": path}
+
+
+@app.get("/file/info")
+def file_info(path: str):
+    p = safe_path(path)
+    if not p.exists():
+        raise HTTPException(404, f"no such path: {path!r}")
+    st = p.stat()
+    return {
+        "path": path, "is_dir": p.is_dir(),
+        "size": st.st_size if not p.is_dir() else None,
+        "mtime": round(st.st_mtime, 1),
+        "sha256": None if p.is_dir() else _sha256_file(p),
+    }
 
 # ---------------------------------------------------------------------------
 # Chunked, resumable transfers
@@ -434,11 +560,25 @@ def _checkpoint_loop():
 
 @app.get("/health")
 def health():
+    mem = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mem[k] = int(v.strip().split()[0])  # kB
+    except OSError:
+        pass
+    total_gb = round(mem.get("MemTotal", 0) / 1048576, 1)
+    avail_gb = round(mem.get("MemAvailable", 0) / 1048576, 1)
+    disk_free_gb = round(shutil.disk_usage(str(BASE_DIR)).free / 1073741824, 1)
     return {
         "status": "ok",
-        "worker": "colab-re-mcp/1.0",
+        "worker": "colab-re-mcp/2.0",
         "uptime_s": round(time.time() - STARTED_AT, 1),
         "cpu_count": os.cpu_count(),
+        "ram_total_gb": total_gb,
+        "ram_available_gb": avail_gb,
+        "disk_free_gb": disk_free_gb,
         "workspace": str(WORKSPACE),
         "jobs_running": sum(
             1 for j in runner.jobs.values() if j.state == "running"

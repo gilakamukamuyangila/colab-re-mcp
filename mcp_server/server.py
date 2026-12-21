@@ -154,6 +154,121 @@ def cancel_job(job_id: str) -> str:
     return json.dumps(r, ensure_ascii=False, indent=1)
 
 
+@mcp.tool()
+def quick_exec(cmd: str, timeout: int = 30) -> str:
+    """Run a SMALL shell command synchronously on Colab and get stdout back
+    immediately (for `which`, `ls`, `file`, quick version checks...).
+    Hard-capped: timeout <=300s, output <=8KB (full log stays on Colab).
+    For anything long/heavy use start_job + job_status/tail_log instead.
+
+    Args:
+        cmd: shell command, e.g. 'file samples/target.bin | head -5'.
+        timeout: max seconds to wait (default 30, capped 300).
+    """
+    try:
+        _guard(cmd)
+        r = client.post_json("/exec", {"cmd": cmd, "timeout": min(int(timeout), 300)})
+    except (BridgeError, ValueError) as e:
+        return _ERR.format(e)
+    out = json.dumps(r, ensure_ascii=False, indent=1)
+    return cap_text(out, cfg.output_cap, cfg.output_hard_cap)
+
+
+@mcp.tool()
+def jobs_list(limit: int = 20) -> str:
+    """List recent jobs on Colab (newest first) — id, name, state, runtime.
+    Handy to re-discover a job_id after the context got trimmed."""
+    try:
+        r = client.get_json(f"/jobs?limit={max(1, min(int(limit), 100))}")
+    except BridgeError as e:
+        return _ERR.format(e)
+    return json.dumps(r, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def wait_job(job_id: str, timeout: int = 60) -> str:
+    """Block until a job finishes or N seconds pass (server-side wait, tunnel
+    friendly). Returns final status + last 20 log lines in one call.
+
+    Args:
+        job_id: id from start_job.
+        timeout: max seconds to wait (default 60, capped 300).
+    """
+    try:
+        r = client.get_json(f"/job/wait/{job_id}?timeout={min(int(timeout), 300)}",
+                            timeout=min(int(timeout), 300) + 30)
+    except BridgeError as e:
+        return _ERR.format(e)
+    text = json.dumps(r, ensure_ascii=False, indent=1)
+    return cap_text(text, cfg.output_cap, cfg.output_hard_cap)
+
+
+# --------------------- v2: remote file conveniences ----------------------
+@mcp.tool()
+def read_file(remote_path: str, max_bytes: int = 16384) -> str:
+    """Read a small text file from the Colab workspace straight into the
+    chat (scripts, notes, GhidraHeadless reports, decompiled snippets...).
+    Capped (default 16KB, max 128KB); download_file for binaries.
+
+    Args:
+        remote_path: file relative to workspace/, e.g. 'out/report.txt'.
+        max_bytes: how much to return (default 16384, capped 131072).
+    """
+    try:
+        r = client.get_json(
+            f"/file?path={urllib.parse.quote(remote_path)}&max_bytes={min(int(max_bytes), 131072)}"
+        )
+    except BridgeError as e:
+        return _ERR.format(e)
+    return json.dumps(r, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def write_file(remote_path: str, content: str) -> str:
+    """Write a text file on Colab (e.g. drop an analysis script, notes, or
+    a bash wrapper) without leaving the chat. Max 4MB — use upload_file for
+    binaries/large files.
+
+    Args:
+        remote_path: destination relative to workspace/, e.g. 'analyze.py'.
+        content: full text content of the file.
+    """
+    try:
+        r = client.post_json("/file", {"path": remote_path, "content": content})
+    except BridgeError as e:
+        return _ERR.format(e)
+    return json.dumps(r, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def delete_path(remote_path: str) -> str:
+    """Delete a file (or an EMPTY directory) inside the Colab workspace.
+    Refuses to delete non-empty dirs — delete contents first (safer against
+    accidental 'rm -rf out').
+
+    Args:
+        remote_path: path relative to workspace/.
+    """
+    try:
+        r = client._request("DELETE", f"/file?path={urllib.parse.quote(remote_path)}")
+    except BridgeError as e:
+        return _ERR.format(e)
+    if isinstance(r, bytes):
+        r = json.loads(r.decode("utf-8", "replace"))
+    return json.dumps(r, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def file_info(remote_path: str) -> str:
+    """Stat a file/dir on Colab: size, mtime, sha256 — check integrity or
+    progress before/after big transfers."""
+    try:
+        r = client.get_json(f"/file/info?path={urllib.parse.quote(remote_path)}")
+    except BridgeError as e:
+        return _ERR.format(e)
+    return json.dumps(r, ensure_ascii=False, indent=1)
+
+
 # ---------------------- resumable file transfer ---------------------------
 @mcp.tool()
 def upload_file(local_path: str, remote_path: str) -> str:
