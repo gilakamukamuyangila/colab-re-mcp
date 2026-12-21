@@ -109,19 +109,49 @@ def ensure_runtime() -> str:
 
 
 # ---------------------------------------------------------------- worker
+def _worker_is_valid(p: Path) -> bool:
+    """A usable worker must define the FastAPI app AND serve it (__main__)."""
+    if not p.exists() or p.stat().st_size < 5000:
+        return False
+    text = p.read_text(errors="replace")
+    return "from fastapi import" in text and "uvicorn.run" in text
+
+
 def fetch_worker() -> None:
-    if WORKER.exists() and "FastAPI" in WORKER.read_text(errors="replace")[:2000]:
-        return
     WORKER.parent.mkdir(parents=True, exist_ok=True)
+    # best: a valid copy already on disk (previous cell run)
+    if _worker_is_valid(WORKER):
+        return
+    # next: repo checkout next to the installer (running from a local clone)
     local = Path("colab/worker.py")
-    if local.exists() and "FastAPI" in local.read_text(errors="replace")[:2000]:
+    if _worker_is_valid(local):
         shutil.copy(local, WORKER)
         return
-    url = f"{REPO_RAW}/colab/worker.py?nocache={int(time.time())}"  # bust CDN cache
-    r = sh(["curl", "-fsSL", url, "-o", str(WORKER)])
-    head = WORKER.read_text(errors="replace")[:2000] if WORKER.exists() else ""
-    if r.returncode != 0 or "FastAPI" not in head:
-        sys.exit("FATAL: could not fetch a valid worker.py (check repo URL)")
+    # raw.githubusercontent is behind a ~5min CDN cache that ignores query
+    # params; validate what we got and fall back to (1) a fresh codeload zip
+    # (not CDN-cached, no auth needed) then (2) the GitHub contents API.
+    repo = REPO_RAW.split("raw.githubusercontent.com/", 1)[1].rsplit("/", 1)[0]  # owner/repo
+    for url in (
+        f"{REPO_RAW}/colab/worker.py?nocache={int(time.time())}",
+        f"https://codeload.github.com/{repo}/zip/refs/heads/main",
+    ):
+        if "codeload.github.com" in url:
+            # download the whole repo zip (always fresh), extract worker.py
+            r = run_quiet(["curl", "-fsSL", url, "-o", str(BASE / "repo.zip")])
+            if r.returncode == 0 and (BASE / "repo.zip").stat().st_size > 1000:
+                run_quiet(["unzip", "-oq", str(BASE / "repo.zip"),
+                           "*/colab/worker.py", "-d", str(BASE)])
+                cand = next(BASE.glob("*/colab/worker.py"), None)
+                if cand and _worker_is_valid(cand):
+                    shutil.copy(cand, WORKER)
+                    (BASE / "repo.zip").unlink(missing_ok=True)
+                    shutil.rmtree(next(BASE.glob("colab-re-mcp*"), BASE / "zz"), ignore_errors=True)
+                    return
+        else:
+            sh(["curl", "-fsSL", url, "-o", str(WORKER)])
+            if _worker_is_valid(WORKER):
+                return
+    sys.exit("FATAL: could not fetch a valid worker.py (CDN cache + codeload failed; retry in 5 min)")
 
 
 def optional_re_tools() -> None:
