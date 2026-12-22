@@ -1,141 +1,163 @@
 ---
 name: colab-re-mcp
-description: Remote Google Colab compute bridge for heavy tasks (reverse engineering, long builds, big data). The agent asks the user to run ONE installer cell in Colab, gets back a temporary URL + token, pairs via MCP tools (pair_session), then runs jobs, transfers files, and retrieves artifacts through the tunnel. Links are NOT permanent — re-pair every session.
+description: Remote Google Colab compute bridge for heavy tasks (reverse engineering, long builds, big data). One-time setup registers a local MCP server; per session the agent asks the user to run ONE installer cell in Colab, gets back a temporary URL + token, pairs via pair_session, then runs jobs, transfers files and retrieves artifacts over the tunnel. Links are NOT permanent — re-pair every session.
 license: MIT
 ---
 
 # Skill: colab-re-mcp — Colab remote compute via MCP
 
-## When to use
+## What's in this folder (self-contained)
 
-Use this skill when the user's own machine is too weak for a heavy compute task
-(big binary analysis, reverse engineering builds, long compiles, large dataset
-processing) and free Google Colab (2 vCPU / ~12GB RAM / ~100GB disk) is enough.
+```
+skill/
+├── SKILL.md            ← this file (the playbook)
+├── SKILL-ID.md         ← quick summary in Indonesian
+├── requirements.txt    ← python deps for the MCP server
+├── mcp_server/         ← the MCP server you will register (4 files, stdlib + mcp + requests only)
+│   ├── server.py       ← entry point: 18 tools (pair_session, start_job, ...)
+│   ├── bridge.py       ← HTTP client: bearer auth, retry, chunked transfer
+│   ├── pairing.py      ← pairing state (~/.colab_re_mcp/state.json)
+│   └── config.py       ← env-var config + output caps
+└── colab/
+    └── colab_install.py ← the ONE cell the user runs on Google Colab
+```
 
-The flow: **the agent asks the user to run one cell in Colab** → the user
-returns a `PAIR_URL` + `PAIR_TOKEN` → the agent pairs → the agent runs
-everything remotely through the MCP tools below.
+The agent PC needs `python >= 3.10` and this folder. That's all.
 
-## CRITICAL RULES (read first)
+## PHASE 0 — one-time install on the agent PC
 
-1. **ALWAYS ASK FIRST — never run the Colab side yourself.**
-   You have no browser here. The user must paste the installer cell into
-   THEIR Colab. Ask, wait for their output, then continue.
+Whoever sets this skill up (you, or the user) must register the MCP server
+with the desktop client ONCE. The server is `mcp_server/server.py`, it
+speaks stdio, no arguments needed.
 
-2. **The URL is NOT permanent.** `*.trycloudflare.com` links change on every
-   Colab restart / reconnect / idle timeout (Colab kills sessions after
-   ~90 min idle on free tier, ~12h max). If every tool call suddenly fails
-   with `unreachable` / `tunnel unreachable after N retries`:
-   - Do NOT debug the code — the session simply died.
-   - Tell the user: "Session Colab-nya mati. Rerun cell installer-nya dan
-     kasih aku PAIR_URL + PAIR_TOKEN yang baru."
-   - Then call `pair_session(url, token)` again. Workspace files may have
-     been wiped by the restart — re-upload if needed.
+1. Install deps into the python that will run it:
 
-3. **Do not paste the token into shared/logged places.** It grants full
-   remote-code-execution on that Colab VM until the session ends.
+```bash
+pip install -r requirements.txt   # mcp, requests
+```
 
-4. **Workspace is ephemeral.** Anything not packed into
-   `workspace/out/artifacts.tar.zst` (via `pack_artifacts`) can vanish on
-   restart. Pack regularly on long jobs; use `pack_artifacts(..., interval=600)`
-   for auto-checkpointing.
+2. Register the server with your MCP client. Examples for the common ones
+   (adjust the path to where this skill folder lives — here `SKILL_DIR`):
 
-## Step 1 — Ask the user to set up Colab (copy this message)
+**Claude Desktop / Claude Code** (`claude_desktop_config.json`):
+```json
+{
+  "mcpServers": {
+    "colab-re-mcp": {
+      "command": "python",
+      "args": ["/absolute/path/to/skill/mcp_server/server.py"]
+    }
+  }
+}
+```
 
-> Buka https://colab.research.google.com (CPU runtime biasa aja), bikin
-> notebook baru, dan paste cell ini, terus run:
+**Hermes / DeepSeek desktop (or any MCP client with a JSON config):**
+same shape — name it `colab-re-mcp`, command `python`, single arg
+`/absolute/path/to/skill/mcp_server/server.py`.
+
+**Anything that only takes a command line:**
+```bash
+python /absolute/path/to/skill/mcp_server/server.py   # stdio MCP on fd 0/1
+```
+
+Env vars (all optional): `COLAB_RE_STATE_FILE` (default
+`~/.colab_re_mcp/state.json`), `COLAB_RE_DOWNLOAD_DIR` (default
+`~/colab_re_downloads`), `COLAB_RE_TIMEOUT` (default 60).
+
+3. Verify the server starts (do this once, not per chat):
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' | python mcp_server/server.py
+```
+A JSON reply containing `"colab-re-mcp"` means it works. If the tools
+appear in your client after restart, Phase 0 is done — never repeat it in
+normal chats.
+
+## PHASE 1 — per session: ASK the user (never skip)
+
+The Colab side is the USER's browser tab, not yours. Send this message
+(keep the cell verbatim):
+
+> Buka https://colab.research.google.com (runtime CPU biasa), bikin
+> notebook baru, paste cell ini dan run:
 >
 > ```python
 > !curl -fsSL "https://raw.githubusercontent.com/gilakamukamuyangila/colab-re-mcp/main/colab/colab_install.py" -o c.py && python c.py
 > ```
 >
-> Tunggu ±1 menit sampai keluar blok `COLAB-RE-MCP SESSION READY` dengan
-> `PAIR_URL` dan `PAIR_TOKEN`. Kalau installer bilang `rerun this cell`,
-> cukup run cell-nya sekali lagi (quick tunnel kadang butuh 2 attempt).
-> Terus kirim ke aku dua baris itu persis.
+> Tunggu ±1 menit sampai muncul blok `COLAB-RE-MCP SESSION READY`
+> berisi `PAIR_URL` dan `PAIR_TOKEN`. Kirim dua baris itu ke aku persis.
+> Kalau installer bilang "rerun this cell", run sekali lagi (tunnel
+> kadang butuh attempt ke-2).
 
-Optional extras you can offer the user:
-- `--with-re-tools`: appends apt RE tools (binutils, file, zstd, strace,
-  ltrace) to the same cell: `... && python c.py --with-re-tools`
-- The Chrome extension (`extension/` folder, load unpacked) keeps the Colab
-  tab alive (anti-AFK) and auto-copies PAIR_URL/PAIR_TOKEN — recommended for
-  long sessions, otherwise the tab must stay open.
+Options you can offer:
+- RE tools: append ` --with-re-tools` to `python c.py` (apt: binutils,
+  file, zstd, strace, ltrace).
+- Long sessions: the user should keep the Colab tab open, or install the
+  Chrome extension from the repo (`extension/`, load unpacked) — it does
+  anti-AFK + auto-copies PAIR_URL/PAIR_TOKEN.
 
-## Step 2 — Pair
+## PHASE 2 — pair (every session, after Colab output arrives)
 
-Tool call:
+Call the MCP tool with the two values the user just gave you:
 ```
-pair_session(url="<PAIR_URL>", token="<PAIR_TOKEN>")
+pair_session(url="https://something-words.trycloudflare.com", token="AbCd...")
 ```
-It health-checks immediately. On success you get RAM/disk/CPU of the VM.
+It health-checks live and replies with the VM's RAM/disk/CPU. If it says
+`paired but health check failed` → wrong URL/token or tunnel already died →
+ask the user to rerun the cell and try again.
 
-If it errors `paired but health check failed`: wrong URL/token or the
-tunnel died between print and pair → ask for a fresh run of the cell.
+State is persisted (`~/.colab_re_mcp/state.json`), so after a client
+restart `health_check()` alone tells you whether the pairing still lives.
 
-## Step 3 — Work remotely (18 MCP tools)
+## PHASE 3 — work remotely (18 MCP tools)
 
 | Situation | Tool |
 | --- | --- |
-| Check machine / session alive | `health_check()` |
+| Machine alive? RAM/disk/uptime | `health_check()` |
 | What survived a restart | `sync_state()` |
-| Small quick command (which, file, ls, version) | `quick_exec(cmd, timeout=30)` — output capped 8KB |
-| Heavy/long task (build, analyze, big script) | `start_job(cmd, cwd, name)` → `job_status` / `tail_log` / `wait_job` |
+| Small command (which, file, ls) | `quick_exec(cmd, timeout=30)` — ≤300s, ≤8KB out |
+| Heavy/long task | `start_job(cmd, cwd="workspace", name)` → `job_status` / `tail_log` / `wait_job` |
 | Kill a stuck job | `cancel_job(job_id)` |
-| Drop a script/text file onto Colab | `write_file(remote_path, content)` |
-| Edit/inspect small text files remotely | `read_file(remote_path)` |
-| Send a big binary (samples, tarballs) | `upload_file(local_path, remote_path)` |
+| Drop script/text onto Colab | `write_file(remote_path, content)` |
+| Read small text file | `read_file(remote_path)` |
+| Send big binary | `upload_file(local_path, remote_path)` |
 | Fetch results | `download_file(remote_path, local_path?)` |
-| Look around the remote workspace | `list_dir(path)` |
-| Check file size/integrity | `file_info(remote_path)` |
+| Look around workspace | `list_dir(path)` |
+| File size/integrity | `file_info(remote_path)` |
 | Clean up | `delete_path(remote_path)` (refuses non-empty dirs) |
-| Snapshot everything in out/ | `pack_artifacts(source="out", archive="out/artifacts.tar.zst", interval=0)` |
+| Snapshot out/ before session dies | `pack_artifacts(source="out", archive="out/artifacts.tar.zst", interval=0)` |
 
-### Patterns that work well
-
-Install tooling once per session (workspace is wiped on restart):
+Patterns:
 ```
-quick_exec("apt-get install -y -qq binutils file zstd || pip install --quiet radare2")
-```
-
-Long analysis job + poll:
-```
-start_job("python analyze.py samples/target.bin", name="r2-analyze")
-wait_job(job_id, timeout=300)      # blocks server-side, returns tail too
-```
-
-Retrieve results:
-```
-pack_artifacts()                   # -> out/artifacts.tar.zst
+quick_exec("pip install --quiet radare2 && r2 -v")
+start_job("python analyze.py samples/target.bin", name="r2")
+wait_job(job_id, timeout=300)              # blocks server-side + tail
+pack_artifacts(interval=600)                # auto-checkpoint every 10 min
 download_file("out/artifacts.tar.zst")
 ```
 
-### Error map
+## THE LINK IS NOT PERMANENT — failure playbook
 
-| Symptom | Meaning | Action |
-| --- | --- | --- |
-| `unreachable` / retries exhausted | session dead / tunnel dropped | ask user to rerun installer cell, re-pair (rule 2) |
-| `HTTP 401` | token wrong/rotated | re-pair |
-| `HTTP 400 path escapes workspace` | tried to touch files outside `workspace/` | path must stay relative to workspace |
-| `HTTP 416` mid-download | end-of-stream signal (normal) | bridge handles it; only an error if bytes are missing |
-| `timeout` state from quick_exec | command exceeded its timeout | switch to `start_job` |
+`*.trycloudflare.com` URLs die with every Colab restart, idle timeout
+(~90 min free tier) or 12h cap. The moment tools return
+`unreachable` / `tunnel unreachable after N retries`:
 
-## Install on the agent PC (one-time, done by whoever sets this skill up)
+1. Do NOT debug the code — the session is simply dead.
+2. Tell the user: "Session Colab-nya mati. Rerun cell installer-nya dan
+   kirim aku PAIR_URL + PAIR_TOKEN yang baru."
+3. `pair_session(url=..., token=...)` again — no MCP restart needed.
+4. Workspace was probably wiped: `sync_state()`, re-upload inputs if gone.
 
-```
-git clone https://github.com/gilakamukamuyangila/colab-re-mcp
-pip install "mcp[cli]" fastapi uvicorn
-python colab-re-mcp/mcp_server/server.py
-```
-Register in the MCP client config (stdio):
-`command: python`, `args: ["<path>/colab-re-mcp/mcp_server/server.py"]`.
-State (pairing) lands in `~/.colab_re_mcp/state.json`; downloads in
-`~/colab_re_downloads/`. No credentials are stored in the repo.
+Other errors: `HTTP 401` → stale token, re-pair. `HTTP 400 path escapes
+workspace` → remote_path must be relative to `workspace/`. `HTTP 416`
+mid-download → normal end-of-stream, the bridge handles it.
 
-## Notes
+## Safety notes
 
-- All remote commands run under `bash -lc` inside the Colab VM with cwd
-  inside `workspace/` — that VM is disposable by design, nothing else on the
-  user's PC is exposed.
-- Output fed back to you is capped (8KB soft / 32KB hard) to protect context;
-  full logs live at `workspace/logs/` on Colab — use `tail_log` with more
-  lines instead of re-running commands.
+- The token is full remote-code-execution on that Colab VM until the
+  session ends — never echo it into shared logs.
+- All remote commands run under `bash -lc` jailed to `workspace/`; the
+  VM is disposable, the user's PC is not exposed.
+- Tool output is capped (8KB soft / 32KB hard) to protect your context;
+  full logs are at `workspace/logs/` on Colab — use `tail_log`.
