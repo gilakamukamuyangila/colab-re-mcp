@@ -139,7 +139,9 @@ class Client:
                 except BridgeError as e:
                     msg = str(e)
                     if "409" in msg or "offset mismatch" in msg:
-                        # worker's offset differs (tunnel hiccup dup/retry) -> re-align
+                        # worker's offset differs (tunnel hiccup dup/retry) ->
+                        # re-align via the clean status endpoint (409-regex
+                        # sniffing only as last resort for old workers)
                         st = self._chunk_ack(upload_id)
                         if st is not None:
                             off = st
@@ -162,7 +164,19 @@ class Client:
         return self.post_json("/upload/finish", {"upload_id": upload_id})
 
     def _chunk_ack(self, upload_id: str) -> int | None:
-        """Ask the worker for its current received offset (from the 409 body)."""
+        """Ask the worker for its current received offset.
+
+        Primary: GET /upload/status/<id> (v2.1+). Fallback for older workers:
+        PUT an empty chunk at index 0 to elicit a 409 whose body carries the
+        worker's real offset (never triggers a write: index 0 with received>0
+        mismatches, and received==0 writes zero bytes either way).
+        """
+        try:
+            r = self.get_json(f"/upload/status/{upload_id}")
+            if "received" in r:
+                return int(r["received"])
+        except BridgeError:
+            pass
         try:
             self._request(
                 "PUT", f"/upload/chunk/{upload_id}/0",

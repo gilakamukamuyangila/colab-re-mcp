@@ -423,6 +423,15 @@ async def upload_chunk(upload_id: str, idx: int, request: Request):
     return {"received": t["received"], "next_index": t["received"] // CHUNK_SIZE}
 
 
+@app.get("/upload/status/{upload_id}")
+def upload_status(upload_id: str):
+    """Clean resync point for clients after a 409: their offset vs ours."""
+    t = _transfers.get(upload_id)
+    if not t:
+        raise HTTPException(404, "unknown upload")
+    return {"received": t["received"], "next_index": t["received"] // CHUNK_SIZE}
+
+
 @app.post("/upload/finish")
 async def upload_finish(request: Request):
     body = await request.json()
@@ -625,14 +634,16 @@ async def pack_endpoint(request: Request):
         raise HTTPException(400, "interval must be >= 0")
     r = pack(body.get("source", "out"), body.get("archive", "out/artifacts.tar.zst"))
     global _checkpoint_interval
-    if interval > 0:
+    if interval == 0 and "interval" in body:
+        _checkpoint_interval = 0  # explicit disable: stop future rounds
+    elif interval > 0:
         _checkpoint_interval = interval
         if not getattr(pack_endpoint, "_timer_started", False):
             pack_endpoint._timer_started = True
             t = threading.Thread(target=_checkpoint_loop, daemon=True)
             t.start()
-    if interval > 0:
-        r["auto_checkpoint_s"] = interval
+    if "interval" in body:
+        r["auto_checkpoint_s"] = _checkpoint_interval
     return r
 
 

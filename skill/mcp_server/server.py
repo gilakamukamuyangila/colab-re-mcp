@@ -61,7 +61,8 @@ def pair_session(url: str, token: str, workspace: str = "workspace") -> str:
         h = client.get_json("/health")
     except BridgeError as e:
         return _ERR.format(
-            f"paired but health check failed: {e} (check URL/token, tunnel may be down)"
+            "pairing saved but health check failed (state IS stored: if the "
+            f"URL/token were typos, pair again with corrected values): {e}"
         )
     return json.dumps({
         "status": "paired",
@@ -165,7 +166,11 @@ def quick_exec(cmd: str, timeout: int = 30) -> str:
     """
     try:
         _guard(cmd)
-        r = client.post_json("/exec", {"cmd": cmd, "timeout": min(int(timeout), 300)})
+        t = min(int(timeout), 300)
+        # HTTP timeout must exceed the command timeout, else a 61-300s
+        # command dies in urllib first and looks like a dead tunnel
+        r = client.post_json("/exec", {"cmd": cmd, "timeout": t},
+                             timeout=t + 30)
     except (BridgeError, ValueError) as e:
         return _ERR.format(e)
     out = json.dumps(r, ensure_ascii=False, indent=1)
@@ -320,19 +325,21 @@ def list_dir(remote_path: str = "") -> str:
 
 @mcp.tool()
 def pack_artifacts(source: str = "out", archive: str = "out/artifacts.tar.zst",
-                   interval: int = 0) -> str:
+                   interval: int | None = None) -> str:
     """Pack analysis artifacts on Colab now (and optionally auto-checkpoint
     periodically) into workspace/out/ so nothing is lost if the session drops.
 
     Args:
         source: folder under workspace/ to pack (default 'out').
-        archive: output path under workspace/ ending .tar.zst or .zip.
-        interval: if >0, also schedule auto-checkpoint every N seconds.
+        archive: output path under workspace/ ending .tar.zst, .tar.gz or .zip.
+        interval: >0 schedule auto-checkpoint every N seconds; 0 DISABLE the
+            auto-checkpoint; omit/None leave the current setting unchanged.
     """
+    payload = {"source": source, "archive": archive}
+    if interval is not None:
+        payload["interval"] = int(interval)
     try:
-        r = client.post_json("/pack", {
-            "source": source, "archive": archive, "interval": int(interval),
-        })
+        r = client.post_json("/pack", payload)
     except BridgeError as e:
         return _ERR.format(e)
     return json.dumps(r, ensure_ascii=False, indent=1)
