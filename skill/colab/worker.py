@@ -309,6 +309,69 @@ def file_read(path: str, max_bytes: int = 16384):
     }
 
 
+# v2.2: package install as a tracked job (agent can poll/cancel it like any other)
+@app.post("/env")
+async def env_install(request: Request):
+    body = await request.json()
+    apt = body.get("apt", [])
+    pip = body.get("pip", [])
+    if isinstance(apt, str):
+        apt = [apt]
+    if isinstance(pip, str):
+        pip = [pip]
+    if not apt and not pip:
+        raise HTTPException(400, "nothing to install: pass 'apt' and/or 'pip' lists")
+    import shlex
+
+    parts = []
+    if apt:
+        parts.append("apt-get install -y " + " ".join(shlex.quote(p) for p in apt))
+    if pip:
+        # PEP 668: system pip on newer Debian/Colab images refuses installs
+        # unless allowed; the flag is harmless where not needed (warning only
+        # on very old pip, and Colab's pip accepts it silently).
+        parts.append(
+            "pip install --break-system-packages "
+            + " ".join(shlex.quote(p) for p in pip)
+        )
+    cmd = " && ".join(parts)
+    return runner.start(cmd, "workspace", name="env-install")
+
+
+# v2.2: grep the workspace (logs, reports, code) without pulling files
+@app.get("/grep")
+def grep(pattern: str, path: str = "logs", max_hits: int = 20, max_line: int = 200):
+    import shlex
+
+    if not pattern or not pattern.strip():
+        raise HTTPException(400, "empty pattern")
+    p = safe_path(path if path else "logs")
+    if not p.exists():
+        raise HTTPException(404, f"no such path: {path!r}")
+    max_hits = max(1, min(int(max_hits), 100))
+    # grep -R works on files AND dirs; -l style not needed, we cap output
+    cmd = (
+        f"grep -rn --binary-files=without-match -m {max_hits} "
+        f"{shlex.quote(pattern)} {shlex.quote(str(p))} 2>/dev/null | head -{max_hits}"
+    )
+    out = subprocess.run(["bash", "-lc", cmd], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         timeout=30)
+    text = out.stdout.decode("utf-8", "replace")[:TEXT_CAP]
+    # strip the workspace prefix so paths read like the rest of the API
+    rel = []
+    for line in text.splitlines():
+        abs_p = str(WORKSPACE) + "/"
+        if line.startswith(abs_p):
+            line = line[len(abs_p):]
+        rel.append(line)
+    return {
+        "pattern": pattern, "path": path, "hits": len(rel),
+        "truncated": out.returncode not in (0, 1),
+        "text": "\n".join(rel)[:TEXT_CAP],
+    }
+
+
 @app.post("/file")
 async def file_write(request: Request):
     body = await request.json()

@@ -14,7 +14,7 @@ skill/
 ├── SKILL-ID.md         ← quick summary in Indonesian
 ├── requirements.txt    ← python deps for the MCP server
 ├── mcp_server/         ← the MCP server you will register (4 files, stdlib + mcp + requests only)
-│   ├── server.py       ← entry point: 18 tools (pair_session, start_job, ...)
+│   ├── server.py       ← entry point: 20 tools (pair_session, start_job, ...)
 │   ├── bridge.py       ← HTTP client: bearer auth, retry, chunked transfer
 │   ├── pairing.py      ← pairing state (~/.colab_re_mcp/state.json)
 │   └── config.py       ← env-var config + output caps
@@ -110,7 +110,7 @@ ask the user to rerun the cell and try again.
 State is persisted (`~/.colab_re_mcp/state.json`), so after a client
 restart `health_check()` alone tells you whether the pairing still lives.
 
-## PHASE 3 — work remotely (18 MCP tools)
+## PHASE 3 — work remotely (20 MCP tools)
 
 | Situation | Tool |
 | --- | --- |
@@ -119,6 +119,8 @@ restart `health_check()` alone tells you whether the pairing still lives.
 | Small command (which, file, ls) | `quick_exec(cmd, timeout=30)` — ≤300s, ≤8KB out |
 | Heavy/long task | `start_job(cmd, cwd="workspace", name)` → `job_status` / `tail_log` / `wait_job` |
 | Kill a stuck job | `cancel_job(job_id)` |
+| **Install RE tools / libs** | `install_packages(apt=["binutils","strace"], pip=["capstone"])` — tracked job: poll/wait/cancel like any job |
+| **Find an error across logs** | `search_logs("ERROR", path="logs")` — grep remote workspace, no download |
 | Drop script/text onto Colab | `write_file(remote_path, content)` |
 | Read small text file | `read_file(remote_path)` |
 | Send big binary | `upload_file(local_path, remote_path)` |
@@ -126,14 +128,17 @@ restart `health_check()` alone tells you whether the pairing still lives.
 | Look around workspace | `list_dir(path)` |
 | File size/integrity | `file_info(remote_path)` |
 | Clean up | `delete_path(remote_path)` (refuses non-empty dirs) |
-| Snapshot out/ before session dies | `pack_artifacts(source="out", archive="out/artifacts.tar.zst", interval=0)` |
+| Snapshot out/ + fetch in one | `pack_artifacts(source="out", archive="out/artifacts.tar.zst", interval=0, download=True)` |
 
 Patterns:
 ```
-quick_exec("pip install --quiet radare2 && r2 -v")
+install_packages(apt=["radare2"], pip=["capstone"])   # tracked env job
+quick_exec("r2 -v")
 start_job("python analyze.py samples/target.bin", name="r2")
 wait_job(job_id, timeout=300)              # blocks server-side + tail
+search_logs("ERROR", path="logs")           # locate failures across job logs
 pack_artifacts(interval=600)                # auto-checkpoint every 10 min
+pack_artifacts(download=True)               # pack NOW + fetch to this PC
 download_file("out/artifacts.tar.zst")
 ```
 

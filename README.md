@@ -35,7 +35,7 @@ colab-re-mcp/
     └── icons/            # icon16/48/128.png
 ```
 
-## Tools MCP (v2.0 — 18 tools)
+## Tools MCP (v2.2 — 20 tools)
 
 | Tool | Fungsi |
 | --- | --- |
@@ -49,6 +49,8 @@ colab-re-mcp/
 | `tail_log(job_id, max_lines?)` | ekor log (di-cap agar hemat konteks LLM). |
 | `cancel_job(job_id)` | SIGTERM lalu SIGKILL ke process group. |
 | `quick_exec(cmd, timeout?)` | **v2:** perintah kecil sinkron (≤300s, output ≤8KB) — `which`, `file`, cek versi, dsb. |
+| `install_packages(apt?, pip?)` | **v2.2:** apt/pip install sebagai job terlacak (poll/wait/cancel, PEP 668-safe). |
+| `search_logs(pattern, path?, max_hits?)` | **v2.2:** grep remote di logs/reports/workspace tanpa download. |
 | `upload_file(local_path, remote_path)` | chunk 1MB, sha256, auto-resume. |
 | `download_file(remote_path, local_path?)` | chunk, sha256, resume dari `.part`. |
 | `list_dir(remote_path?)` | listing dalam workspace. |
@@ -56,7 +58,7 @@ colab-re-mcp/
 | `write_file(remote_path, content)` | **v2:** tulis file teks di Colab dari chat (≤4MB) — drop script tanpa upload. |
 | `delete_path(remote_path)` | **v2:** hapus file / dir kosong (menolak dir berisi — anti rm -rf). |
 | `file_info(remote_path)` | **v2:** stat + sha256 file/direktori di Colab. |
-| `pack_artifacts(source?, archive?, interval?)` | zip/tar.zst + auto-checkpoint berkala ke `workspace/out/`. |
+| `pack_artifacts(source?, archive?, interval?, download?)` | pack tar.zst/tar.gz/zip + auto-checkpoint berkala; `download=True` juga menarik hasilnya ke PC lokal (sha256-verified). |
 
 Semua akses file di Colab **dikunci ke `workspace/`** (path traversal guard di `safe_path`).
 

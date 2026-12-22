@@ -325,7 +325,8 @@ def list_dir(remote_path: str = "") -> str:
 
 @mcp.tool()
 def pack_artifacts(source: str = "out", archive: str = "out/artifacts.tar.zst",
-                   interval: int | None = None) -> str:
+                   interval: int | None = None, download: bool = False,
+                   local_path: str = "") -> str:
     """Pack analysis artifacts on Colab now (and optionally auto-checkpoint
     periodically) into workspace/out/ so nothing is lost if the session drops.
 
@@ -334,15 +335,70 @@ def pack_artifacts(source: str = "out", archive: str = "out/artifacts.tar.zst",
         archive: output path under workspace/ ending .tar.zst, .tar.gz or .zip.
         interval: >0 schedule auto-checkpoint every N seconds; 0 DISABLE the
             auto-checkpoint; omit/None leave the current setting unchanged.
+        download: also fetch the finished archive to this PC (sha256-verified).
+        local_path: local destination when download=True; default
+            <download_dir>/<basename>.
     """
+    from pathlib import Path as _P
+
     payload = {"source": source, "archive": archive}
     if interval is not None:
         payload["interval"] = int(interval)
     try:
         r = client.post_json("/pack", payload)
+        if download:
+            dest = _P(local_path).expanduser() if local_path else (
+                cfg.download_dir / Path(r["archive"]).name
+            )
+            d = client.download_file(r["archive"], dest)
+            r["downloaded"] = d
     except BridgeError as e:
         return _ERR.format(e)
     return json.dumps(r, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def install_packages(apt: list[str] | None = None, pip: list[str] | None = None) -> str:
+    """Install packages on the Colab VM as a TRACKED job — poll it with
+    job_status / wait_job, cancel with cancel_job, full log via tail_log.
+    Runs apt-get install (and) pip install in one job; shell-quoted, so
+    package names and version specs are safe.
+
+    Args:
+        apt: system packages (apt-get), e.g. ['binutils', 'strace'].
+        pip: python packages (pip install), e.g. ['capstone', 'unicorn'].
+    """
+    apt = apt or []
+    pip = pip or []
+    if not apt and not pip:
+        return _ERR.format("nothing to install: pass apt and/or pip lists")
+    try:
+        r = client.post_json("/env", {"apt": apt, "pip": pip})
+    except BridgeError as e:
+        return _ERR.format(e)
+    return json.dumps(r, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def search_logs(pattern: str, path: str = "logs", max_hits: int = 20) -> str:
+    """Grep the Colab workspace (logs, reports, code) without downloading
+    files. Matches carry path:lineno:line — handy to find an error across
+    job logs or locate a string in reports.
+
+    Args:
+        pattern: regex accepted by grep; plain substrings also work.
+        path: dir/file under workspace/ to search (default 'logs').
+        max_hits: max matches returned (default 20, capped 100).
+    """
+    try:
+        r = client.get_json(
+            f"/grep?pattern={urllib.parse.quote(pattern)}"
+            f"&path={urllib.parse.quote(path)}&max_hits={min(int(max_hits), 100)}"
+        )
+    except BridgeError as e:
+        return _ERR.format(e)
+    return cap_text(json.dumps(r, ensure_ascii=False, indent=1),
+                    cfg.output_cap, cfg.output_hard_cap)
 
 
 if __name__ == "__main__":
