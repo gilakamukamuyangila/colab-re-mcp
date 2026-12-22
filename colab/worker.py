@@ -11,6 +11,7 @@ sitting behind a Cloudflare quick tunnel.
 from __future__ import annotations
 
 import hashlib
+import gzip
 import hmac
 import os
 import secrets
@@ -507,6 +508,39 @@ _checkpoint_lock = threading.Lock()
 _checkpoint_interval: int | None = None
 
 
+def _staged_pack_name(archive: Path) -> Path:
+    """artifacts.tar.zst -> artifacts.tar.gz (full-suffix swap; with_suffix()
+    would only replace the last suffix and produce artifacts.tar.tar.gz)."""
+    name = archive.name
+    for suf in (".tar.zst", ".tar.gz", ".zip"):
+        if name.endswith(suf):
+            return archive.with_name(name[: -len(suf)] + ".tar.gz")
+    return archive  # unreachable: extension validated by the caller
+
+
+def _install(staged: Path, target: Path) -> None:
+    """Move staged file onto target atomically; cross-device safe (EXDEV)."""
+    try:
+        os.replace(staged, target)
+    except OSError:  # different filesystem: copy beside target, then replace
+        beside = target.with_name(target.name + ".installing")
+        shutil.copyfile(staged, beside)
+        os.replace(beside, target)
+        staged.unlink(missing_ok=True)
+
+
+def _zstd_compress(plain: Path, out: Path) -> bool:
+    """Compress via the zstd binary; False if missing, failed or 0-byte
+    (exit code alone is not proof: some builds write nothing to pipes)."""
+    if not shutil.which("zstd"):
+        return False
+    import subprocess as sp
+
+    r = sp.run(["zstd", "-q", "-f", "-T2", str(plain), "-o", str(out)],
+               capture_output=True)
+    return r.returncode == 0 and out.exists() and out.stat().st_size > 0
+
+
 def pack(source_rel: str, archive_rel: str) -> dict:
     with _checkpoint_lock:
         src = safe_path(source_rel)
@@ -516,55 +550,79 @@ def pack(source_rel: str, archive_rel: str) -> dict:
         if not archive_rel.endswith((".tar.zst", ".zip", ".tar.gz")):
             raise HTTPException(400, "archive must end with .tar.zst, .tar.gz or .zip")
         archive.parent.mkdir(parents=True, exist_ok=True)
-        tmp = archive.with_suffix(archive.suffix + ".tmp")
-        if archive_rel.endswith(".zip"):
-            import zipfile
 
-            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
-                for child in sorted(src.rglob("*")):
-                    if child.is_file():
-                        z.write(child, str(child.relative_to(src)))
-            tmp.replace(archive)
-        else:  # .tar.zst (preferred) or .tar.gz (stdlib fallback)
-            import shutil as _sh
+        # Stage OUTSIDE the source tree (TMP_DIR sits beside workspace/, not
+        # inside it) so temp files can never be self-included by rglob; the
+        # final move is an atomic replace onto the target.
+        # Skip ANY prior archive of ours in the source dir: the requested
+        # target AND every extension we may have produced in earlier rounds
+        # (.tar.gz fallback changes the name between rounds).
+        skip_names = {archive.name}
+        stem = archive.name
+        for suf in (".tar.zst", ".tar.gz", ".zip"):
+            if stem.endswith(suf):
+                stem = stem[: -len(suf)]
+                break
+        skip_names |= {stem + s for s in (".tar.zst", ".tar.gz", ".zip")}
+        stage = TMP_DIR / f"pack-{uuid.uuid4().hex[:8]}"
+        stage.mkdir(parents=True, exist_ok=True)
+        try:
+            if archive_rel.endswith(".zip"):
+                import zipfile
 
-            mode = "tar.zst" if archive_rel.endswith(".tar.zst") else "tar.gz"
-            with tarfile.open(tmp, "w" if mode == "tar.zst" else "w:gz") as tar:
-                for child in sorted(src.rglob("*")):
-                    tar.add(child, arcname=str(child.relative_to(src)))
-            if mode == "tar.zst":
-                if _sh.which("zstd"):  # compress the plain tar via the binary
-                    import subprocess as sp
-
-                    final = archive.with_suffix(archive.suffix + ".tmp2")
-                    with open(tmp, "rb") as fin, open(final, "wb") as fout:
-                        sp.run(["zstd", "-T2", "-f", "-", "-o", "/dev/stdout"],
-                               stdin=fin, stdout=fout, check=True)
-                    tmp.unlink(missing_ok=True)
-                    final.replace(archive)
-                else:
-                    # no zstd binary and no zstandard module on many Colab
-                    # images -> deliver a plain tar with a .tar.zst name is a
-                    # lie; fall back to a real gzip archive instead
-                    gz = archive.with_suffix(".tar.gz")
-                    with tarfile.open(gz, "w:gz") as tar:
-                        for child in sorted(src.rglob("*")):
-                            tar.add(child, arcname=str(child.relative_to(src)))
-                    tmp.unlink(missing_ok=True)
-                    archive = gz
-        sha = _sha256_file(archive)
-        return {
-            "archive": str(archive.relative_to(WORKSPACE)),
-            "size": archive.stat().st_size,
-            "sha256": sha,
-            "source": source_rel,
-        }
+                staged = stage / "archive.zip"
+                with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                    for child in sorted(src.rglob("*")):
+                        if child.is_file() and child.name not in skip_names:
+                            z.write(child, str(child.relative_to(src)))
+                target = archive
+            else:  # tar family
+                plain = stage / "archive.tar"
+                with tarfile.open(plain, "w") as tar:  # uncompressed tar first
+                    for child in sorted(src.rglob("*")):
+                        if child.name in skip_names:
+                            continue  # never pack a previous round into itself
+                        # recursive=False: rglob already yielded every child
+                        tar.add(child, arcname=str(child.relative_to(src)),
+                                recursive=False)
+                target = archive
+                if archive_rel.endswith(".tar.gz"):
+                    staged = stage / "archive.tar.gz"
+                    with open(plain, "rb") as fin, gzip.open(staged, "wb") as fout:
+                        shutil.copyfileobj(fin, fout)
+                else:  # .tar.zst requested
+                    staged = stage / "archive.tar.zst"
+                    if not _zstd_compress(plain, staged):
+                        # no usable zstd -> deliver real gzip under a .tar.gz
+                        # name (never a mislabeled or double-extension file)
+                        staged = stage / "archive.tar.gz"
+                        with open(plain, "rb") as fin, gzip.open(staged, "wb") as fout:
+                            shutil.copyfileobj(fin, fout)
+                        target = _staged_pack_name(archive)
+            _install(staged, target)
+            size = target.stat().st_size
+            if size <= 0:  # silent-data-loss guard: never report a 0-byte win
+                raise HTTPException(500, "pack produced a 0-byte archive")
+            sha = _sha256_file(target)
+            return {
+                "archive": str(target.relative_to(WORKSPACE)),
+                "size": size,
+                "sha256": sha,
+                "source": source_rel,
+            }
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)  # no .tmp/.tmp2 leftovers
 
 
 @app.post("/pack")
 async def pack_endpoint(request: Request):
     body = await request.json()
-    interval = int(body.get("interval", 0))
+    try:
+        interval = int(body.get("interval", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "interval must be an integer")
+    if interval < 0:
+        raise HTTPException(400, "interval must be >= 0")
     r = pack(body.get("source", "out"), body.get("archive", "out/artifacts.tar.zst"))
     global _checkpoint_interval
     if interval > 0:
@@ -641,7 +699,9 @@ def state():
                 "size": c.stat().st_size,
                 "mtime": round(c.stat().st_mtime, 1),
             }
-            for c in sorted(OUT_DIR.glob("*.tar.zst")) + sorted(OUT_DIR.glob("*.zip"))
+            for c in sorted(
+                OUT_DIR.glob("*.tar.zst")) + sorted(OUT_DIR.glob("*.tar.gz"))
+            + sorted(OUT_DIR.glob("*.zip"))
         ],
         "auto_checkpoint_s": _checkpoint_interval,
     }
